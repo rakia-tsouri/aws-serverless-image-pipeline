@@ -1,0 +1,123 @@
+{
+  "Comment": "Image workflow: Validate -> [Thumbnail | Web version + watermark | Metadata] -> Save -> Notify",
+  "StartAt": "Validate",
+  "States": {
+    "Validate": {
+      "Type": "Task",
+      "Resource": "${ValidateFunctionArn}",
+      "Next": "ProcessImage"
+    },
+    "ProcessImage": {
+      "Type": "Parallel",
+      "ResultPath": "$.results",
+      "Branches": [
+        {
+          "StartAt": "CreateThumbnail",
+          "States": {
+            "CreateThumbnail": {
+              "Type": "Task",
+              "Resource": "${ProcessFunctionArn}",
+              "Parameters": {
+                "variant": "thumbnail",
+                "imageId.$": "$.imageId",
+                "bucket.$": "$.bucket",
+                "key.$": "$.key"
+              },
+              "End": true
+            }
+          }
+        },
+        {
+          "StartAt": "CreateWebVersion",
+          "States": {
+            "CreateWebVersion": {
+              "Type": "Task",
+              "Resource": "${ProcessFunctionArn}",
+              "Parameters": {
+                "variant": "web",
+                "imageId.$": "$.imageId",
+                "bucket.$": "$.bucket",
+                "key.$": "$.key"
+              },
+              "End": true
+            }
+          }
+        },
+        {
+          "StartAt": "ExtractMetadata",
+          "States": {
+            "ExtractMetadata": {
+              "Type": "Task",
+              "Resource": "${MetadataFunctionArn}",
+              "Parameters": {
+                "imageId.$": "$.imageId",
+                "bucket.$": "$.bucket",
+                "key.$": "$.key"
+              },
+              "End": true
+            }
+          }
+        }
+      ],
+      "Next": "SaveResult"
+    },
+    "SaveResult": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:updateItem",
+      "Parameters": {
+        "TableName": "${TableName}",
+        "Key": {
+          "imageId": {
+            "S.$": "$.imageId"
+          }
+        },
+        "UpdateExpression": "SET #s = :done, thumbnailKey = :t, webKey = :w, imgWidth = :wd, imgHeight = :ht, imgFormat = :f, sizeBytes = :sz, dominantColor = :c, processedAt = :now REMOVE expiresAt",
+        "ExpressionAttributeNames": {
+          "#s": "status"
+        },
+        "ExpressionAttributeValues": {
+          ":done": {
+            "S": "DONE"
+          },
+          ":t": {
+            "S.$": "$.results[0].key"
+          },
+          ":w": {
+            "S.$": "$.results[1].key"
+          },
+          ":wd": {
+            "N.$": "States.JsonToString($.results[2].width)"
+          },
+          ":ht": {
+            "N.$": "States.JsonToString($.results[2].height)"
+          },
+          ":f": {
+            "S.$": "$.results[2].format"
+          },
+          ":sz": {
+            "N.$": "States.JsonToString($.sizeBytes)"
+          },
+          ":c": {
+            "S.$": "$.results[2].dominantColor"
+          },
+          ":now": {
+            "S.$": "$$.State.EnteredTime"
+          }
+        }
+      },
+      "ResultPath": null,
+      "Next": "NotifySuccess"
+    },
+    "NotifySuccess": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sns:publish",
+      "Parameters": {
+        "TopicArn": "${TopicArn}",
+        "Subject": "Image processed",
+        "Message.$": "States.Format('Image {} was processed successfully ({}x{} {}).', $.imageId, $.results[2].width, $.results[2].height, $.results[2].format)"
+      },
+      "ResultPath": null,
+      "End": true
+    }
+  }
+}
