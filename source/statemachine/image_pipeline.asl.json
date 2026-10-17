@@ -5,6 +5,15 @@
     "Validate": {
       "Type": "Task",
       "Resource": "${ValidateFunctionArn}",
+      "Retry": [
+        {
+          "ErrorEquals": ["Lambda.ServiceException", "Lambda.AWSLambdaException", "Lambda.SdkClientException", "Lambda.TooManyRequestsException"],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [{"ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "MarkFailed"}],
       "Next": "ProcessImage"
     },
     "ProcessImage": {
@@ -17,12 +26,8 @@
             "CreateThumbnail": {
               "Type": "Task",
               "Resource": "${ProcessFunctionArn}",
-              "Parameters": {
-                "variant": "thumbnail",
-                "imageId.$": "$.imageId",
-                "bucket.$": "$.bucket",
-                "key.$": "$.key"
-              },
+              "Parameters": {"variant": "thumbnail", "imageId.$": "$.imageId", "bucket.$": "$.bucket", "key.$": "$.key"},
+              "Retry": [{"ErrorEquals": ["States.TaskFailed", "Lambda.ServiceException", "Lambda.TooManyRequestsException"], "IntervalSeconds": 2, "MaxAttempts": 2, "BackoffRate": 2}],
               "End": true
             }
           }
@@ -33,12 +38,8 @@
             "CreateWebVersion": {
               "Type": "Task",
               "Resource": "${ProcessFunctionArn}",
-              "Parameters": {
-                "variant": "web",
-                "imageId.$": "$.imageId",
-                "bucket.$": "$.bucket",
-                "key.$": "$.key"
-              },
+              "Parameters": {"variant": "web", "imageId.$": "$.imageId", "bucket.$": "$.bucket", "key.$": "$.key"},
+              "Retry": [{"ErrorEquals": ["States.TaskFailed", "Lambda.ServiceException", "Lambda.TooManyRequestsException"], "IntervalSeconds": 2, "MaxAttempts": 2, "BackoffRate": 2}],
               "End": true
             }
           }
@@ -49,16 +50,14 @@
             "ExtractMetadata": {
               "Type": "Task",
               "Resource": "${MetadataFunctionArn}",
-              "Parameters": {
-                "imageId.$": "$.imageId",
-                "bucket.$": "$.bucket",
-                "key.$": "$.key"
-              },
+              "Parameters": {"imageId.$": "$.imageId", "bucket.$": "$.bucket", "key.$": "$.key"},
+              "Retry": [{"ErrorEquals": ["States.TaskFailed", "Lambda.ServiceException", "Lambda.TooManyRequestsException"], "IntervalSeconds": 2, "MaxAttempts": 2, "BackoffRate": 2}],
               "End": true
             }
           }
         }
       ],
+      "Catch": [{"ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "MarkFailed"}],
       "Next": "SaveResult"
     },
     "SaveResult": {
@@ -66,43 +65,19 @@
       "Resource": "arn:aws:states:::dynamodb:updateItem",
       "Parameters": {
         "TableName": "${TableName}",
-        "Key": {
-          "imageId": {
-            "S.$": "$.imageId"
-          }
-        },
+        "Key": {"imageId": {"S.$": "$.imageId"}},
         "UpdateExpression": "SET #s = :done, thumbnailKey = :t, webKey = :w, imgWidth = :wd, imgHeight = :ht, imgFormat = :f, sizeBytes = :sz, dominantColor = :c, processedAt = :now REMOVE expiresAt",
-        "ExpressionAttributeNames": {
-          "#s": "status"
-        },
+        "ExpressionAttributeNames": {"#s": "status"},
         "ExpressionAttributeValues": {
-          ":done": {
-            "S": "DONE"
-          },
-          ":t": {
-            "S.$": "$.results[0].key"
-          },
-          ":w": {
-            "S.$": "$.results[1].key"
-          },
-          ":wd": {
-            "N.$": "States.JsonToString($.results[2].width)"
-          },
-          ":ht": {
-            "N.$": "States.JsonToString($.results[2].height)"
-          },
-          ":f": {
-            "S.$": "$.results[2].format"
-          },
-          ":sz": {
-            "N.$": "States.JsonToString($.sizeBytes)"
-          },
-          ":c": {
-            "S.$": "$.results[2].dominantColor"
-          },
-          ":now": {
-            "S.$": "$$.State.EnteredTime"
-          }
+          ":done": {"S": "DONE"},
+          ":t": {"S.$": "$.results[0].key"},
+          ":w": {"S.$": "$.results[1].key"},
+          ":wd": {"N.$": "States.JsonToString($.results[2].width)"},
+          ":ht": {"N.$": "States.JsonToString($.results[2].height)"},
+          ":f": {"S.$": "$.results[2].format"},
+          ":sz": {"N.$": "States.JsonToString($.sizeBytes)"},
+          ":c": {"S.$": "$.results[2].dominantColor"},
+          ":now": {"S.$": "$$.State.EnteredTime"}
         }
       },
       "ResultPath": null,
@@ -118,6 +93,39 @@
       },
       "ResultPath": null,
       "End": true
+    },
+    "MarkFailed": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:updateItem",
+      "Parameters": {
+        "TableName": "${TableName}",
+        "Key": {"imageId": {"S.$": "$.imageId"}},
+        "UpdateExpression": "SET #s = :failed, errorMessage = :e, processedAt = :now REMOVE expiresAt",
+        "ExpressionAttributeNames": {"#s": "status"},
+        "ExpressionAttributeValues": {
+          ":failed": {"S": "FAILED"},
+          ":e": {"S.$": "States.Format('{}: {}', $.error.Error, $.error.Cause)"},
+          ":now": {"S.$": "$$.State.EnteredTime"}
+        }
+      },
+      "ResultPath": null,
+      "Next": "NotifyFailure"
+    },
+    "NotifyFailure": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sns:publish",
+      "Parameters": {
+        "TopicArn": "${TopicArn}",
+        "Subject": "Image processing failed",
+        "Message.$": "States.Format('Image {} failed. Reason: {}', $.imageId, $.error.Error)"
+      },
+      "ResultPath": null,
+      "Next": "WorkflowFailed"
+    },
+    "WorkflowFailed": {
+      "Type": "Fail",
+      "Error": "ImageProcessingFailed",
+      "Cause": "See the MarkFailed state and the DynamoDB record for details."
     }
   }
 }
