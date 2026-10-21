@@ -241,3 +241,110 @@ Resources:
       TimeToLiveSpecification:
         AttributeName: expiresAt
         Enabled: true
+
+  # ---------------------------------------------------------------- Compute
+  PillowLayer:
+    Type: AWS::Serverless::LayerVersion
+    Properties:
+      Description: Pillow image library (built by scripts/build_layer.sh)
+      ContentUri: source/layers/pillow/
+      CompatibleRuntimes: [python3.12]
+      CompatibleArchitectures: [x86_64]
+      RetentionPolicy: Delete
+
+  PresignFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Description: Creates the DynamoDB record and returns a pre-signed S3 POST for the upload
+      CodeUri: source/functions/presign/
+      Handler: app.handler
+      Environment:
+        Variables:
+          SOURCE_BUCKET: !Ref SourceBucket
+      Policies:
+        - S3WritePolicy: {BucketName: !Ref SourceBucket}
+        - DynamoDBWritePolicy: {TableName: !Ref ImagesTable}
+      Events:
+        CreateUpload:
+          Type: HttpApi
+          Properties: {ApiId: !Ref HttpApi, Path: /api/uploads, Method: POST}
+
+  ImagesFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Description: Lists processed images and returns the status of one image
+      CodeUri: source/functions/images/
+      Handler: app.handler
+      Policies:
+        - DynamoDBReadPolicy: {TableName: !Ref ImagesTable}
+      Events:
+        ListImages:
+          Type: HttpApi
+          Properties: {ApiId: !Ref HttpApi, Path: /api/images, Method: GET}
+        GetImage:
+          Type: HttpApi
+          Properties: {ApiId: !Ref HttpApi, Path: "/api/images/{imageId}", Method: GET}
+
+  StarterFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Description: Polls SQS and starts one Step Functions execution per uploaded image
+      CodeUri: source/functions/starter/
+      Handler: app.handler
+      Environment:
+        Variables:
+          STATE_MACHINE_ARN: !Ref ImageStateMachine
+      Policies:
+        - DynamoDBWritePolicy: {TableName: !Ref ImagesTable}
+        - Statement:
+            - Effect: Allow
+              Action: states:StartExecution
+              Resource: !Ref ImageStateMachine
+      Events:
+        UploadQueue:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt ImageQueue.Arn
+            BatchSize: 10
+            FunctionResponseTypes: [ReportBatchItemFailures]
+            ScalingConfig:
+              MaximumConcurrency: 5
+
+  ValidateFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Description: Workflow step 1 - checks size, content type and that the file is a real image
+      CodeUri: source/functions/validate/
+      Handler: app.handler
+      MemorySize: 512
+      Layers: [!Ref PillowLayer]
+      Policies:
+        - S3ReadPolicy: {BucketName: !Ref SourceBucket}
+
+  ProcessFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Description: Workflow step 2 - creates the thumbnail or the watermarked web version
+      CodeUri: source/functions/process/
+      Handler: app.handler
+      MemorySize: 1024
+      Timeout: 60
+      Layers: [!Ref PillowLayer]
+      Environment:
+        Variables:
+          PROCESSED_BUCKET: !Ref ProcessedBucket
+          WATERMARK_TEXT: !Ref WatermarkText
+      Policies:
+        - S3ReadPolicy: {BucketName: !Ref SourceBucket}
+        - S3WritePolicy: {BucketName: !Ref ProcessedBucket}
+
+  MetadataFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Description: Workflow step 2 - extracts dimensions, format and dominant colour
+      CodeUri: source/functions/metadata/
+      Handler: app.handler
+      MemorySize: 512
+      Layers: [!Ref PillowLayer]
+      Policies:
+        - S3ReadPolicy: {BucketName: !Ref SourceBucket}
