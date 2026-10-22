@@ -348,3 +348,87 @@ Resources:
       Layers: [!Ref PillowLayer]
       Policies:
         - S3ReadPolicy: {BucketName: !Ref SourceBucket}
+
+  # ---------------------------------------------------------------- Orchestration
+  ImageStateMachine:
+    Type: AWS::Serverless::StateMachine
+    Properties:
+      Type: STANDARD
+      DefinitionUri: source/statemachine/image_pipeline.asl.json
+      DefinitionSubstitutions:
+        ValidateFunctionArn: !GetAtt ValidateFunction.Arn
+        ProcessFunctionArn: !GetAtt ProcessFunction.Arn
+        MetadataFunctionArn: !GetAtt MetadataFunction.Arn
+        TableName: !Ref ImagesTable
+        TopicArn: !Ref NotificationTopic
+      Tracing:
+        Enabled: true
+      Policies:
+        - LambdaInvokePolicy: {FunctionName: !Ref ValidateFunction}
+        - LambdaInvokePolicy: {FunctionName: !Ref ProcessFunction}
+        - LambdaInvokePolicy: {FunctionName: !Ref MetadataFunction}
+        - DynamoDBWritePolicy: {TableName: !Ref ImagesTable}
+        - SNSPublishMessagePolicy: {TopicName: !GetAtt NotificationTopic.TopicName}
+
+  # ---------------------------------------------------------------- API + CDN
+  HttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 50
+        ThrottlingRateLimit: 25
+
+  OriginAccessControl:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub "${AWS::StackName}-oac"
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  Distribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: !Sub "${AWS::StackName} - site, processed images and API"
+        DefaultRootObject: index.html
+        HttpVersion: http2and3
+        PriceClass: PriceClass_100
+        Origins:
+          - Id: frontend
+            DomainName: !GetAtt FrontendBucket.RegionalDomainName
+            S3OriginConfig: {OriginAccessIdentity: ""}
+            OriginAccessControlId: !GetAtt OriginAccessControl.Id
+          - Id: processed
+            DomainName: !GetAtt ProcessedBucket.RegionalDomainName
+            S3OriginConfig: {OriginAccessIdentity: ""}
+            OriginAccessControlId: !GetAtt OriginAccessControl.Id
+          - Id: api
+            DomainName: !Sub "${HttpApi}.execute-api.${AWS::Region}.amazonaws.com"
+            CustomOriginConfig:
+              OriginProtocolPolicy: https-only
+              OriginSSLProtocols: [TLSv1.2]
+        DefaultCacheBehavior:
+          TargetOriginId: frontend
+          ViewerProtocolPolicy: redirect-to-https
+          Compress: true
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6 # Managed-CachingOptimized
+        CacheBehaviors:
+          - PathPattern: /thumbs/*
+            TargetOriginId: processed
+            ViewerProtocolPolicy: redirect-to-https
+            Compress: true
+            CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
+          - PathPattern: /web/*
+            TargetOriginId: processed
+            ViewerProtocolPolicy: redirect-to-https
+            Compress: true
+            CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
+          - PathPattern: /api/*
+            TargetOriginId: api
+            ViewerProtocolPolicy: https-only
+            AllowedMethods: [GET, HEAD, OPTIONS, PUT, POST, PATCH, DELETE]
+            CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad # Managed-CachingDisabled
+            OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac # Managed-AllViewerExceptHostHeader
