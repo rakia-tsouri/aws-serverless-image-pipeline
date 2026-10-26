@@ -90,5 +90,103 @@
   <div class="bar"><span id="viewer-info"></span><button type="button" id="viewer-close">Close</button></div>
 </dialog>
 
+<script>
+const MAX_BYTES = 10 * 1024 * 1024;
+const TYPES = ["image/jpeg", "image/png", "image/webp"];
+const STAGES = ["Uploaded", "Processing", "Ready"];
+const $ = (id) => document.getElementById(id);
+
+async function api(path, options) {
+  const res = await fetch(path, options);
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(body.message || `Request failed (${res.status}).`);
+  return body;
+}
+
+function el(tag, props = {}, ...children) {
+  const node = Object.assign(document.createElement(tag), props);
+  node.append(...children);
+  return node;
+}
+
+function renderJob(job, stage, message, failed) {
+  job.className = "job" + (failed ? " failed" : "");
+  job.querySelector(".frames").replaceChildren(...STAGES.map((label, i) =>
+    el("li", { textContent: label, className: i === stage ? "on" : i < stage ? "done" : "" })));
+  job.querySelector(".msg").textContent = message;
+}
+
+async function upload(file) {
+  const job = el("li", {}, el("div", { className: "name", textContent: file.name }), el("ul", { className: "frames", style: "padding:0;margin:0" }), el("p", { className: "msg" }));
+  $("jobs").prepend(job);
+
+  if (!TYPES.includes(file.type)) return renderJob(job, -1, "This file type is not supported. Choose a JPEG, PNG or WebP image.", true);
+  if (file.size > MAX_BYTES) return renderJob(job, -1, "The file is larger than 10 MB. Choose a smaller image.", true);
+
+  try {
+    renderJob(job, 0, "Requesting an upload link…");
+    const { imageId, upload: target } = await api("/api/uploads", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ filename: file.name, contentType: file.type }),
+    });
+
+    const form = new FormData();
+    Object.entries(target.fields).forEach(([k, v]) => form.append(k, v));
+    form.append("file", file); // the file must be the last field
+    const res = await fetch(target.url, { method: "POST", body: form });
+    if (!res.ok) throw new Error("The upload to storage was rejected. Try again.");
+
+    renderJob(job, 0, "Uploaded. Waiting for the workflow to start…");
+    await track(job, imageId);
+  } catch (err) {
+    renderJob(job, -1, err.message, true);
+  }
+}
+
+async function track(job, imageId) {
+  for (let attempt = 0; attempt < 80; attempt++) {
+    await new Promise((r) => setTimeout(r, 1500));
+    const item = await api(`/api/images/${imageId}`);
+    if (item.status === "DONE") {
+      renderJob(job, 3, "Ready. The image is in the library.");
+      return loadLibrary();
+    }
+    if (item.status === "FAILED") return renderJob(job, -1, `Processing failed. ${item.error}`, true);
+    renderJob(job, item.status === "PROCESSING" ? 1 : 0, item.status === "PROCESSING" ? "Resizing, watermarking and reading metadata…" : "Uploaded. Waiting for the workflow to start…");
+  }
+  renderJob(job, -1, "This is taking longer than expected. Check the Step Functions console.", true);
+}
+
+async function loadLibrary() {
+  const { images } = await api("/api/images");
+  const grid = $("grid");
+  if (!images.length) {
+    grid.replaceChildren(el("p", { className: "empty", textContent: "Processed images appear here. Upload one to start." }));
+    return;
+  }
+  grid.replaceChildren(...images.map((img) => {
+    const card = el("button", { className: "card", type: "button" },
+      el("span", { className: "thumb", style: `--c:${img.dominantColor || "#ccd"}` }, el("img", { src: img.thumbUrl, alt: img.filename, loading: "lazy" })),
+      el("span", { className: "meta" }, el("b", { textContent: img.filename }), el("small", { textContent: `${img.width} × ${img.height} · ${img.format}` })));
+    card.addEventListener("click", () => {
+      $("viewer-img").src = img.webUrl;
+      $("viewer-img").alt = img.filename;
+      $("viewer-info").textContent = `${img.filename} · ${(img.sizeBytes / 1024).toFixed(0)} KB original`;
+      $("viewer").showModal();
+    });
+    return card;
+  }));
+}
+
+const drop = $("drop");
+$("file").addEventListener("change", (e) => { [...e.target.files].forEach(upload); e.target.value = ""; });
+drop.addEventListener("dragover", (e) => { e.preventDefault(); drop.classList.add("over"); });
+drop.addEventListener("dragleave", () => drop.classList.remove("over"));
+drop.addEventListener("drop", (e) => { e.preventDefault(); drop.classList.remove("over"); [...e.dataTransfer.files].forEach(upload); });
+drop.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); $("file").click(); } });
+$("viewer-close").addEventListener("click", () => $("viewer").close());
+loadLibrary().catch((err) => { $("grid").replaceChildren(el("p", { className: "empty", textContent: err.message })); });
+</script>
 </body>
 </html>
